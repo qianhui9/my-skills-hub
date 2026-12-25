@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+import os
 import subprocess
+import sys
 from pathlib import Path
+
+import pytest
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -63,6 +67,42 @@ def test_install_aris_codex_dry_run_has_no_project_writes(tmp_path: Path) -> Non
 def test_install_aris_codex_avoids_bash4_associative_arrays() -> None:
     text = INSTALL_SCRIPT.read_text()
     assert "declare -A" not in text
+
+
+@pytest.mark.parametrize("quiet", [False, True])
+def test_install_aris_codex_warns_on_windows_copy_fallback(tmp_path: Path, quiet: bool) -> None:
+    repo = make_minimal_aris_repo(tmp_path)
+    project = tmp_path / "project"
+    project.mkdir()
+    shim = tmp_path / "bin"
+    shim.mkdir()
+    (shim / "uname").write_text('#!/bin/sh\nprintf "MINGW64_NT-10.0\\n"\n')
+    # Simulate Git Bash's copy fallback; this is not a native Windows test.
+    (shim / "ln").write_text(
+        f"#!{sys.executable}\n"
+        "import shutil, sys\n"
+        "assert len(sys.argv) == 4 and sys.argv[1] == '-s'\n"
+        "shutil.copytree(sys.argv[2], sys.argv[3])\n"
+    )
+    for command in shim.iterdir():
+        command.chmod(0o755)
+    command = [
+        "bash", str(INSTALL_SCRIPT), str(project), "--aris-repo", str(repo), "--all", "--no-doc"
+    ]
+    if quiet:
+        command.append("--quiet")
+    result = subprocess.run(
+        command, input="y\n", text=True, capture_output=True, check=True,
+        env={**os.environ, "PATH": f"{shim}{os.pathsep}{os.environ['PATH']}"},
+    )
+
+    installed = project / ".agents" / "skills" / "alpha"
+    assert installed.is_dir() and not installed.is_symlink()
+    assert result.stderr.count("Windows bash copied") == 1
+    assert "do not track upstream changes" in result.stderr
+    assert "reconcile will report conflicts" in result.stderr
+    assert "uninstall will leave them in place" in result.stderr
+    assert "Codex install complete" not in result.stdout
 
 
 def test_goal_pulse_managed_doc_preserves_user_text_and_no_doc(tmp_path: Path) -> None:
@@ -533,3 +573,121 @@ def test_smart_update_codex_overlay_preserves_custom_local_copy(tmp_path: Path) 
 
     assert "Needs merge: 1" in result.stdout
     assert (local / "auto-review-loop" / "SKILL.md").read_text() == custom_text
+
+
+def test_codex_leaf_follows_selected_skills(tmp_path: Path) -> None:
+    repo = make_minimal_aris_repo(tmp_path)
+    project = tmp_path / "project"
+    project.mkdir()
+    source = repo / "agents/aris-fanout-leaf.toml"
+    source.parent.mkdir()
+    source.write_bytes((REPO_ROOT / "agents" / source.name).read_bytes())
+    target = project / ".codex/agents" / source.name
+    for name in ("research-lit", "proof-checker"):
+        make_skill(repo / "skills/skills-codex" / name, "# fanout")
+    cmd = ["bash", str(INSTALL_SCRIPT), str(project), "--aris-repo", str(repo), "--quiet"]
+    run(cmd + ["--skills", "alpha"])
+    assert not target.exists()
+    run(cmd + ["--skills", "research-lit,proof-checker", "--dry-run"])
+    assert not target.exists()
+    run(cmd + ["--skills", "research-lit,proof-checker"])
+    assert not target.is_symlink() and target.read_bytes() == source.read_bytes()
+    source.write_text(source.read_text() + "\n# revised\n")
+    run(cmd + ["--reconcile", "--exclude", "proof-checker"])
+    assert target.read_bytes() == source.read_bytes()
+    run(cmd + ["--reconcile", "--exclude", "research-lit"])
+    assert not target.exists()
+    run(cmd + ["--skills", "research-lit"])
+    assert target.is_file()
+    run(cmd + ["--uninstall"])
+    assert not target.exists()
+    run(cmd + ["--all"])
+    target.write_text("local role")
+    run(cmd + ["--reconcile"])
+    run(cmd + ["--uninstall"])
+    assert target.read_text() == "local role"
+
+
+def test_copy_update_adds_role_without_replacing_customizations(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    local = project / ".agents/skills"
+    local.mkdir(parents=True)
+    make_skill(local / "idea-creator", 'agent_type: "aris-fanout-leaf"\n')
+    target = project / ".codex/agents/aris-fanout-leaf.toml"
+    cmd = ["bash", str(UPDATE_SCRIPT), "--project", str(project), "--skip-new"]
+    run(cmd)
+    assert not target.exists()
+    run(cmd + ["--apply"])
+    assert target.read_bytes() == (REPO_ROOT / "agents" / target.name).read_bytes()
+    target.write_text("edited")
+    run(cmd + ["--apply"])
+    assert target.read_text() == "edited"
+
+
+def test_copy_update_readme_global_path_installs_leaf(tmp_path: Path) -> None:
+    env = {**os.environ, "HOME": str(tmp_path)}
+    local = tmp_path / ".codex/skills"
+    make_skill(local / "research-lit", 'agent_type: "aris-fanout-leaf"\n')
+    target = tmp_path / ".codex/agents/aris-fanout-leaf.toml"
+    cmd = ["bash", str(UPDATE_SCRIPT), "--local", str(local)]
+    run(cmd, env=env)
+    assert not target.exists()
+    run(cmd + ["--apply"], env=env)
+    assert target.read_bytes() == (REPO_ROOT / "agents" / target.name).read_bytes()
+    target.write_text("my role")
+    run(cmd + ["--apply"], env=env)
+    assert target.read_text() == "my role"
+
+
+def test_custom_copy_paths_do_not_install_global_leaf(tmp_path: Path) -> None:
+    env = {**os.environ, "HOME": str(tmp_path)}
+    custom = tmp_path / "custom/skills"
+    local = tmp_path / ".codex/skills"
+    for path in (custom, local):
+        make_skill(path / "research-lit", 'agent_type: "aris-fanout-leaf"\n')
+    cmd = ["bash", str(UPDATE_SCRIPT), "--apply", "--skip-new"]
+    run(cmd + ["--local", str(custom)], env=env)
+    run(cmd + ["--upstream", str(custom), "--local", str(local)], env=env)
+    assert not (tmp_path / ".codex/agents").exists()
+    assert not (custom.parent / "agents").exists()
+
+
+def test_failed_skill_link_leaves_no_unmanaged_role(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    shim = tmp_path / "bin"
+    shim.mkdir()
+    (shim / "ln").write_text("#!/bin/sh\nexit 42\n")
+    (shim / "ln").chmod(0o755)
+    cmd = ["bash", str(INSTALL_SCRIPT), str(project), "--quiet", "--skills", "research-lit"]
+    failed = run(cmd, env={**os.environ, "PATH": f"{shim}:{os.environ['PATH']}"}, check=False)
+    assert failed.returncode == 42
+    role = project / ".codex/agents/aris-fanout-leaf.toml"
+    assert not role.exists()
+    run(cmd)
+    assert role.is_file()
+    run(["bash", str(INSTALL_SCRIPT), str(project), "--quiet", "--uninstall"])
+    assert not role.exists()
+
+
+def test_copy_update_preserves_non_directory_codex_path(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    make_skill(project / ".agents/skills/research-lit", 'agent_type: "aris-fanout-leaf"\n')
+    (project / ".codex").write_text("local file")
+    run(["bash", str(UPDATE_SCRIPT), "--project", str(project), "--skip-new", "--apply"])
+    assert (project / ".codex").read_text() == "local file"
+
+
+def test_role_copy_failure_keeps_skill_manifest_and_allows_retry(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    shim = tmp_path / "bin"
+    shim.mkdir()
+    (shim / "cp").write_text('#!/bin/sh\ncase "$1" in */aris-fanout-leaf.toml) exit 45;; esac\nexec /bin/cp "$@"\n')
+    (shim / "cp").chmod(0o755)
+    cmd = ["bash", str(INSTALL_SCRIPT), str(project), "--quiet"]
+    run(cmd + ["--skills", "research-lit"], env={**os.environ, "PATH": f"{shim}:{os.environ['PATH']}"})
+    assert (project / ".aris/installed-skills-codex.txt").exists()
+    assert not list((project / ".codex/agents").iterdir())
+    run(cmd + ["--reconcile", "--skip-new"])
+    assert (project / ".codex/agents/aris-fanout-leaf.toml").is_file()
