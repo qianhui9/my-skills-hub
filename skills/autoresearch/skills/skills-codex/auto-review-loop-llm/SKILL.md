@@ -46,6 +46,8 @@ Add to `~/.codex/settings.json`:
 | **OpenAI** | `https://api.openai.com/v1` | `gpt-6.1-sol`, `gpt-6-astra` |
 | **DeepSeek** | `https://api.deepseek.com/v1` | `deepseek-chat`, `deepseek-reasoner` |
 | **MiniMax** | `https://api.minimax.io/v1` | `MiniMax-M3` |
+
+> **MiniMax compatibility (absorbed from retired `auto-review-loop-minimax`):** if `mcp__minimax-chat__minimax_chat` is configured, it can be used as the transport; otherwise use the direct OpenAI-compatible MiniMax endpoint above with `MINIMAX_API_KEY` and `MINIMAX_MODEL` mapped to `LLM_API_KEY` / `LLM_MODEL` (`LLM_BASE_URL=https://api.minimax.io/v1`).
 | **Kimi (Moonshot)** | `https://api.moonshot.cn/v1` | `moonshot-v1-8k`, `moonshot-v1-32k` |
 | **ZhiPu (GLM)** | `https://open.bigmodel.cn/api/paas/v4` | `glm-4`, `glm-4-plus` |
 | **SiliconFlow** | `https://api.siliconflow.cn/v1` | `Qwen/Qwen2.5-72B-Instruct` |
@@ -65,7 +67,7 @@ different model). Calls to `api.openai.com` automatically use
 
 ```
 mcp__llm-chat__chat:
-  message: |
+  prompt: |
     [Review prompt content]
   model: "deepseek-chat"
   system: "You are a senior ML reviewer..."
@@ -140,7 +142,7 @@ Persist state to `review-stage/REVIEW_STATE.json` after each round:
 ```
 mcp__llm-chat__chat:
   system: "You are a senior ML reviewer (NeurIPS/ICML level)."
-  message: |
+  prompt: |
     [Round N/MAX_ROUNDS of autonomous review loop]
 
     [Full research context: claims, methods, results, known weaknesses]
@@ -181,7 +183,7 @@ curl -s "${LLM_BASE_URL}/chat/completions" \
 
 #### Phase C: Implement Fixes
 
-Priority: metric additions > reframing > new experiments
+Add a metric when it resolves a specific review concern that the existing results cannot settle. Use existing measurements when they already answer it.
 
 #### Phase D: Wait for Results
 
@@ -240,7 +242,7 @@ Append to `review-stage/AUTO_REVIEW.md`:
 ```
 mcp__llm-chat__chat:
   system: "You are a senior ML reviewer (NeurIPS/ICML level)."
-  message: |
+  prompt: |
     [Round N/MAX_ROUNDS of autonomous review loop]
 
     ## Previous Review Summary (Round N-1)
@@ -268,6 +270,6 @@ mcp__llm-chat__chat:
 ## Output Protocols
 
 > Follow these shared protocols for all output files:
-> - **[Output Versioning Protocol](../../shared-references/output-versioning.md)** — write timestamped file first, then copy to fixed name
-> - **[Output Manifest Protocol](../../shared-references/output-manifest.md)** — log every output to MANIFEST.md
-> - **[Output Language Protocol](../../shared-references/output-language.md)** — respect the project's language setting
+> - **[Output Versioning Protocol](../shared-references/output-versioning.md)** — write timestamped file first, then copy to fixed name
+> - **[Output Manifest Protocol](../shared-references/output-manifest.md)** — maintain `MANIFEST.md` only above the 15-artifact threshold
+> - **[Output Language Protocol](../shared-references/output-language.md)** — respect the project's language setting

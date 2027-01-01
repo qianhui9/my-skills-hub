@@ -4,6 +4,7 @@
 # This installer manages a flat Codex project layout:
 #   <project>/.agents/skills/<skill-name> -> <aris-repo>/skills/<package>/<skill-name>
 #
+#   <project>/.codex/agents/aris-fanout-leaf.toml (copy for fan-out skills)
 # Managed entries are tracked in:
 #   <project>/.aris/installed-skills-codex.txt
 #
@@ -78,6 +79,8 @@ REPLACE_LINK_NAMES=()
 SELECT_GROUPS=""     # comma list from --groups
 SELECT_SKILLS=""     # comma list from --skills
 EXCLUDE_SKILLS=""    # comma list from --exclude
+PROFILE=""           # "" (legacy) | core | all
+PRUNE_TO_PROFILE=false
 SELECT_ALL=false
 NEW_POLICY=""        # "" (prompt) | add | skip
 LIST_GROUPS=false
@@ -99,6 +102,8 @@ while [[ $# -gt 0 ]]; do
         --groups) SELECT_GROUPS="${SELECT_GROUPS:+$SELECT_GROUPS,}${2:?--groups requires A,B,...}"; shift 2 ;;
         --skills) SELECT_SKILLS="${SELECT_SKILLS:+$SELECT_SKILLS,}${2:?--skills requires X,Y,...}"; shift 2 ;;
         --exclude) EXCLUDE_SKILLS="${EXCLUDE_SKILLS:+$EXCLUDE_SKILLS,}${2:?--exclude requires X,Y,...}"; shift 2 ;;
+        --profile) PROFILE="${2:?--profile requires core|all}"; [[ "$PROFILE" == "core" || "$PROFILE" == "all" ]] || die "invalid --profile '$PROFILE' (expected core or all)"; shift 2 ;;
+        --prune-to-profile) PRUNE_TO_PROFILE=true; shift ;;
         --all) SELECT_ALL=true; shift ;;
         --add-new) NEW_POLICY="add"; shift ;;
         --skip-new) NEW_POLICY="skip"; shift ;;
@@ -246,6 +251,14 @@ catalog_desc_of() { awk -F'\t' -v s="$1" '$1=="skill" && $2==s {print (NF>=5?$5:
 catalog_requires() { awk -F'\t' -v s="$1" '$1=="skill" && $2==s && $4!="-" {print $4; exit}' "$CATALOG_PATH" | tr ',' '\n'; }
 catalog_skills_in_group() { awk -F'\t' -v g="$1" '$1=="skill" && $3==g {print $2}' "$CATALOG_PATH"; }
 catalog_has_skill() { awk -F'\t' -v s="$1" '$1=="skill" && $2==s {found=1; exit} END{exit !found}' "$CATALOG_PATH"; }
+profiles_ok() { [[ -n "${PROFILES_PATH:-}" && -f "$PROFILES_PATH" ]]; }
+profile_skills() {  # $1 = core | all
+    if [[ "$1" == "core" ]]; then
+        awk -F'\t' '!/^#/ && NF>=3 && $2=="core" {print $1}' "$PROFILES_PATH"
+    else
+        awk -F'\t' '!/^#/ && NF>=3 && $2!="retired" {print $1}' "$PROFILES_PATH"
+    fi
+}
 
 in_file() { grep -qxF "$1" "$2" 2>/dev/null; }
 upstream_has_skill() { grep -q "^skill|$1|" "$2"; }
@@ -393,7 +406,7 @@ build_selection() {  # $1 = upstream file, $2 = declined-candidates out file, $3
     validate_selection_flags "$upstream"
 
     local has_selection_flags=false
-    [[ -n "$SELECT_GROUPS$SELECT_SKILLS" ]] && has_selection_flags=true
+    [[ -n "$SELECT_GROUPS$SELECT_SKILLS$PROFILE" ]] && has_selection_flags=true
     local fresh=true
     [[ -f "$MANIFEST_PATH" ]] && fresh=false
 
@@ -401,8 +414,19 @@ build_selection() {  # $1 = upstream file, $2 = declined-candidates out file, $3
     if $fresh; then
         if $SELECT_ALL || { ! $has_selection_flags && { $QUIET || [[ ! -t 0 ]]; }; }; then
             grep '^skill|' "$upstream" | cut -d'|' -f2 > "$out"
+        elif [[ -n "$PROFILE" && -z "$SELECT_GROUPS$SELECT_SKILLS" ]]; then
+            profiles_ok || die "--profile needs $PROFILES_PATH (update your aris-repo clone)"
+            profile_skills "$PROFILE" | while read -r name; do
+                upstream_has_skill "$name" "$upstream" && echo "$name"
+            done >> "$out" || true
         elif $has_selection_flags; then
-            subset_choice=true
+            [[ -z "$PROFILE" ]] && subset_choice=true
+            if [[ -n "$PROFILE" ]]; then
+                profiles_ok || die "--profile needs $PROFILES_PATH (update your aris-repo clone)"
+                profile_skills "$PROFILE" | while read -r name; do
+                    upstream_has_skill "$name" "$upstream" && echo "$name"
+                done >> "$out" || true
+            fi
             for g in $(echo "$SELECT_GROUPS" | tr ',' ' '); do
                 catalog_skills_in_group "$g" | while read -r name; do
                     upstream_has_skill "$name" "$upstream" && echo "$name"
@@ -427,6 +451,22 @@ build_selection() {  # $1 = upstream file, $2 = declined-candidates out file, $3
             upstream_has_skill "$name" "$upstream" && echo "$name"
         done >> "$out" || true
         # Flag-based additions re-enable previously declined skills.
+        if [[ -n "$PROFILE" ]]; then
+            profiles_ok || die "--profile needs $PROFILES_PATH (update your aris-repo clone)"
+            if [[ "$PROFILE" == "core" && "$PRUNE_TO_PROFILE" == "true" ]]; then
+                local keep_core; keep_core="$(mktemp -t aris-core.XXXX)"
+                profile_skills core > "$keep_core"
+                local kept; kept="$(mktemp -t aris-kept.XXXX)"
+                grep -xF -f "$keep_core" "$out" > "$kept" 2>/dev/null || true
+                mv "$kept" "$out"
+                rm -f "$keep_core"
+            fi
+            profile_skills "$PROFILE" | while read -r name; do
+                upstream_has_skill "$name" "$upstream" || continue
+                [[ "$PROFILE" == "all" ]] && in_file "$name" "$declined_out" && continue
+                echo "$name"
+            done >> "$out" || true
+        fi
         for g in $(echo "$SELECT_GROUPS" | tr ',' ' '); do
             catalog_skills_in_group "$g" | while read -r name; do
                 upstream_has_skill "$name" "$upstream" && echo "$name"
@@ -441,7 +481,9 @@ build_selection() {  # $1 = upstream file, $2 = declined-candidates out file, $3
             echo "$name"
         done > "$new_file" || true
         if [[ -s "$new_file" ]]; then
-            if $SELECT_ALL || [[ "$NEW_POLICY" == "add" ]]; then
+            if [[ "$PROFILE" == "core" ]]; then
+                log "→ keeping core profile (skipping new non-core skill(s))"
+            elif $SELECT_ALL || [[ "$NEW_POLICY" == "add" ]]; then
                 cat "$new_file" >> "$out"
                 log "→ adding $(wc -l < "$new_file" | tr -d ' ') new upstream skill(s) (--all/--add-new)"
             elif [[ "$NEW_POLICY" == "skip" ]] || $QUIET || [[ ! -t 0 ]]; then
@@ -533,6 +575,7 @@ LOCK_DIR="$PROJECT_ARIS_DIR/$LOCK_DIR_NAME"
 DOC_FILE="$PROJECT_PATH/$DOC_FILE_NAME"
 LEGACY_NESTED="$PROJECT_PATH/.agents/skills/aris"
 CATALOG_PATH="$ARIS_REPO/$CATALOG_REL"
+PROFILES_PATH="$ARIS_REPO/tools/skill-profiles.tsv"
 DECLINED_PATH="$PROJECT_ARIS_DIR/$DECLINED_NAME"
 
 if $LIST_GROUPS; then
@@ -658,6 +701,63 @@ print_plan() {
     fi
 }
 
+# Codex can list a linked role yet refuse to spawn it. Copy the small TOML
+# and record its digest in the manifest header to preserve any local edits.
+leaf_digest() {
+    if command -v sha256sum >/dev/null; then
+        sha256sum < "$1" | awk '{print $1}'
+    else
+        shasum -a 256 < "$1" | awk '{print $1}'
+    fi
+}
+
+sync_leaf() {
+    local selected="$1" old="" digest=""
+    local source="$ARIS_REPO/agents/aris-fanout-leaf.toml"
+    local dir="$PROJECT_PATH/.codex/agents"
+    local target="$dir/aris-fanout-leaf.toml"
+    if [[ -f "$MANIFEST_PATH" ]]; then
+        old="$(awk -F'\t' '$1=="leaf_sha256"{print $2; exit}' "$MANIFEST_PATH")"
+    fi
+    if [[ -n "$selected" && -f "$source" ]] &&
+       grep -Eq '^skill[|](research-lit|idea-creator|proof-checker)[|]' "$selected"; then
+        digest="$(leaf_digest "$source")"
+    fi
+    [[ -n "$digest$old" ]] || return 0
+    if [[ -L "$PROJECT_PATH/.codex" || -L "$dir" || -L "$target" ||
+          ( -e "$PROJECT_PATH/.codex" && ! -d "$PROJECT_PATH/.codex" ) ||
+          ( -e "$dir" && ! -d "$dir" ) ]]; then
+        warn "skipping linked role or unusable parent: $target"
+        return 0
+    fi
+    if [[ -e "$target" ]]; then
+        if [[ -z "$old" || ! -f "$target" || "$(leaf_digest "$target")" != "$old" ]]; then
+            warn "preserving local Codex role: $target"
+            return 0
+        fi
+        if [[ -z "$digest" ]]; then
+            log "  - $target"
+            $DRY_RUN || rm -f "$target"
+            return 0
+        fi
+    fi
+    [[ -n "$digest" ]] || return 0
+    if [[ ! -f "$target" || "$digest" != "$old" ]]; then
+        log "  + $target"
+        if ! $DRY_RUN; then
+            local tmp=""
+            if ! mkdir -p "$dir" || ! tmp="$(mktemp "$dir/.aris-leaf.XXXXXX")" ||
+               ! cp "$source" "$tmp" || ! mv -f "$tmp" "$target"; then
+                [[ -z "$tmp" ]] || rm -f "$tmp"
+                warn "could not install optional Codex role $target; keeping existing behavior"
+                LEAF_SHA256="$old"
+                return 0
+            fi
+        fi
+    fi
+    LEAF_SHA256="$digest"
+}
+
 write_manifest_tmp() {
     local plan="$1" out="$2"
     {
@@ -666,6 +766,7 @@ write_manifest_tmp() {
         printf "project_root\t%s\n" "$PROJECT_PATH"
         printf "generated\t%s\n" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
         printf "packages\t%s\n" "$(selected_packages | paste -sd, -)"
+        if [[ -n "${LEAF_SHA256:-}" ]]; then printf 'leaf_sha256\t%s\n' "$LEAF_SHA256"; fi
         printf "kind\tname\tsource_rel\ttarget_rel\tmode\n"
         awk -F'|' '$1=="REUSE"||$1=="ADOPT"||$1=="CREATE"||$1=="UPDATE_TARGET"{print}' "$plan" \
         | while IFS='|' read -r _ kind name source_rel _extra; do
@@ -918,6 +1019,7 @@ do_uninstall() {
             warn "skipping $name during uninstall; not a symlink"
         fi
     done < "$manifest_data"
+    sync_leaf ""
     rm -f "$manifest_data"
     if ! $DRY_RUN; then
         mv -f "$MANIFEST_PATH" "$MANIFEST_PREV"
@@ -979,6 +1081,7 @@ fi
 
 if $DRY_RUN; then
     log ""
+    sync_leaf "$SELECTED_UPSTREAM"
     log "(dry-run) no changes made"
     rm -f "$UPSTREAM_FILE" "$MANIFEST_DATA" "$PLAN_FILE" "$SELECTED_FILE" "$SELECTED_UPSTREAM" "$DECLINED_CANDIDATES"
     exit 0
@@ -986,14 +1089,17 @@ fi
 
 N_CHANGES="$(awk -F'|' '$1=="CREATE"||$1=="UPDATE_TARGET"||$1=="REMOVE"{n++} END{print n+0}' "$PLAN_FILE")"
 if (( N_CHANGES > 0 )); then
-    prompt "Apply these $N_CHANGES changes?" || { log "aborted"; exit 0; }
+    prompt "Apply these $N_CHANGES changes? [y/N]" || { log "aborted"; exit 0; }
 fi
 
 MANIFEST_TMP="$MANIFEST_PATH.tmp.$$"
-write_manifest_tmp "$PLAN_FILE" "$MANIFEST_TMP"
 log ""
 log "Applying:"
+# A failed skill link must not leave an untracked role or remove an existing one.
 apply_plan "$PLAN_FILE"
+LEAF_SHA256=""
+sync_leaf "$SELECTED_UPSTREAM"
+write_manifest_tmp "$PLAN_FILE" "$MANIFEST_TMP"
 commit_manifest "$MANIFEST_TMP"
 
 # #366: persist declined skills + global repo pointer (best-effort, after
@@ -1007,11 +1113,24 @@ update_agents_doc "$INSTALLED_NAMES"
 
 if ! $DRY_RUN; then
     local_bad=0
+    windows_copy=0
+    windows_bash=false
+    # OSTYPE is lowercase (msys); uname -s is MINGW64_NT-... / CYGWIN_NT-...
+    platform="$(printf '%s' "$(uname -s 2>/dev/null):${OSTYPE:-}" | tr '[:lower:]' '[:upper:]')"
+    case "$platform" in
+        *MINGW*|*MSYS*|*CYGWIN*) windows_bash=true ;;
+    esac
     while IFS=$'\t' read -r kind name source_rel target_rel mode; do
         [[ -z "$name" ]] && continue
         target_path="$PROJECT_PATH/$target_rel"
         expected_target="$ARIS_REPO/$source_rel"
         if [[ ! -L "$target_path" ]]; then
+            # Git Bash ln -s copies the skill directory when it cannot create a symlink.
+            if $windows_bash && [[ -d "$target_path" ]]; then
+                windows_copy=$((windows_copy + 1))
+                local_bad=$((local_bad + 1))
+                continue
+            fi
             warn "verify: missing symlink $target_path"
             local_bad=$((local_bad + 1))
             continue
@@ -1027,6 +1146,9 @@ if ! $DRY_RUN; then
         /^kind\tname\tsource_rel\ttarget_rel\tmode$/ { in_body=1; next }
         in_body && NF==5 { print }
     ' "$MANIFEST_PATH")
+    if (( windows_copy > 0 )); then
+        warn "Windows bash copied $windows_copy skill/support directories instead of creating symlinks. These copies do not track upstream changes; reconcile will report conflicts and uninstall will leave them in place. For a managed Windows install, use tools/install_aris.ps1 -Platform codex in a fresh target directory."
+    fi
     (( local_bad == 0 )) && log "" && log "✓ Codex install complete. $N_CHANGES changes applied."
 fi
 

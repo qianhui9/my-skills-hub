@@ -61,7 +61,7 @@ DEFAULT_MODEL = os.environ.get("GEMINI_REVIEW_MODEL", "")
 DEFAULT_SYSTEM = os.environ.get("GEMINI_REVIEW_SYSTEM", "")
 DEFAULT_BACKEND = os.environ.get("GEMINI_REVIEW_BACKEND", "api")
 DEFAULT_TIMEOUT_SEC = int(os.environ.get("GEMINI_REVIEW_TIMEOUT_SEC", "600"))
-DEFAULT_API_MODEL = os.environ.get("GEMINI_REVIEW_API_MODEL", "gemini-2.5-flash")
+DEFAULT_API_MODEL = os.environ.get("GEMINI_REVIEW_API_MODEL", "gemini-3.8-flash")
 DEFAULT_AGY_PRINT_TIMEOUT = os.environ.get("GEMINI_REVIEW_AGY_PRINT_TIMEOUT", f"{DEFAULT_TIMEOUT_SEC}s")
 MAX_STATUS_WAIT_SECONDS = int(os.environ.get("GEMINI_REVIEW_MAX_STATUS_WAIT_SECONDS", "30"))
 AGY_APP_DATA_DIR = Path(
@@ -1305,10 +1305,11 @@ def run_gemini_api_review(
     model_family_error = require_gemini_model(selected_model, "Gemini API")
     if model_family_error:
         return None, model_family_error
-    request_payload: dict[str, Any] = {
-        "contents": [],
-        "generationConfig": {"temperature": 0.2},
-    }
+    model_path = gemini_api_model_path(selected_model)
+    request_payload: dict[str, Any] = {"contents": []}
+    # Gemini 3.8 Flash deprecates explicit sampling parameters.
+    if not model_path.rsplit("/", 1)[-1].startswith("gemini-3.8-flash"):
+        request_payload["generationConfig"] = {"temperature": 0.2}
     selected_system = (system or DEFAULT_SYSTEM).strip()
     if selected_system:
         request_payload["systemInstruction"] = {"parts": [{"text": selected_system}]}
@@ -1326,7 +1327,6 @@ def run_gemini_api_review(
     user_parts.extend(inline_parts)
     request_payload["contents"].append({"role": "user", "parts": user_parts})
 
-    model_path = gemini_api_model_path(selected_model)
     url = f"https://generativelanguage.googleapis.com/v1beta/{model_path}:generateContent"
     request = urllib.request.Request(
         url,
@@ -1504,13 +1504,22 @@ def start_async_review(
 
     try:
         worker = subprocess.Popen(
-            [sys.executable, str(Path(__file__).resolve()), "--run-job", job_id],
-            stdin=subprocess.DEVNULL,
+            [sys.executable, str(Path(__file__).resolve()), "--run-queued-job", job_id],
+            stdin=subprocess.PIPE,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             close_fds=True,
             start_new_session=True,
         )
+        # Release the worker only after the last launcher write. Otherwise a
+        # fast review can finish before its queued snapshot is persisted.
+        try:
+            job["workerPid"] = worker.pid
+            job["updatedAt"] = utc_now()
+            write_json(job_path, job)
+            worker.stdin.write(b"1")
+        finally:
+            worker.stdin.close()
     except OSError as exc:
         job["status"] = "failed"
         job["completedAt"] = utc_now()
@@ -1519,9 +1528,6 @@ def start_async_review(
         write_json(job_path, job)
         return None, job["error"]
 
-    job["workerPid"] = worker.pid
-    job["updatedAt"] = utc_now()
-    write_json(job_path, job)
     debug_log(f"JOB_START job_id={job_id} worker_pid={worker.pid}")
     return serialize_job(job), None
 
@@ -1540,6 +1546,11 @@ def get_review_status(job_id: str, *, wait_seconds: int = 0) -> tuple[dict[str, 
     while True:
         job = read_json(job_path)
         if job.get("status") in {"queued", "running"} and not is_pid_alive(job.get("workerPid")):
+            # The worker can publish its result and exit between the first
+            # read and the PID check. Never replace that final record.
+            job = read_json(job_path)
+            if job.get("status") in TERMINAL_JOB_STATES:
+                return serialize_job(job), None
             job["status"] = "failed"
             job["error"] = "Background review worker exited before writing a final result"
             job["completedAt"] = utc_now()
@@ -1834,7 +1845,11 @@ def handle_request(request: dict[str, Any]) -> dict[str, Any] | None:
 
 def main() -> None:
     _init_stdio()
-    if len(sys.argv) == 3 and sys.argv[1] == "--run-job":
+    if len(sys.argv) == 3 and sys.argv[1] == "--run-queued-job":
+        if sys.stdin.read(1) != b"1":
+            raise SystemExit(1)
+        raise SystemExit(run_async_job(sys.argv[2]))
+    elif len(sys.argv) == 3 and sys.argv[1] == "--run-job":
         raise SystemExit(run_async_job(sys.argv[2]))
 
     debug_log(f"=== {SERVER_NAME} starting ===")

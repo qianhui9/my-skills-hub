@@ -19,6 +19,11 @@ import json
 import math
 import os
 import sys
+
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8")
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8")
 import tempfile
 from dataclasses import asdict, dataclass, field
 from itertools import combinations
@@ -110,6 +115,15 @@ def rect_intersection(first: Rect, second: Rect) -> Rect | None:
     if x1 <= x0 or y1 <= y0:
         return None
     return x0, y0, x1, y1
+
+
+def rects_overlap(first: Rect, second: Rect) -> bool:
+    return (
+        first[0] <= second[2]
+        and first[2] >= second[0]
+        and first[1] <= second[3]
+        and first[3] >= second[1]
+    )
 
 
 def rect_overlap_ratio(first: Rect, second: Rect) -> float:
@@ -404,8 +418,9 @@ def audit_page_geometry(
         hit_indexes: list[int] = []
         hit_rectangles: list[Rect] = []
         for stroke in page.strokes:
-            expanded = rect_expand(inner, max(0.0, stroke.width) / 2)
-            if rect_intersection(expanded, rect_expand(stroke.bbox, stroke.width / 2)) is None:
+            half_width = max(0.0, stroke.width) / 2
+            expanded = rect_expand(inner, half_width)
+            if not rects_overlap(expanded, rect_expand(stroke.bbox, half_width)):
                 continue
             if any(segment_intersects_rect(segment, expanded) for segment in stroke.segments):
                 hit_indexes.append(stroke.index)

@@ -44,6 +44,7 @@ Each phase builds on the previous one's output. The final deliverables are a val
 - **COMPACT = false** — When `true`, generate compact summary files for short-context models and session recovery. Writes `idea-stage/IDEA_CANDIDATES.md` (top 3-5 ideas only) at the end of this workflow. Downstream skills read this instead of the full `idea-stage/IDEA_REPORT.md`.
 - **RENDER_HTML = true** — When `true` (default), auto-render `idea-stage/IDEA_REPORT.md` to HTML at workflow end via `/render-html`. Uses `--no-review` (the source MD already went through novelty + cross-model review during Phase 3). Set `false` to skip, or pass `— render html: false`.
 - **REF_PAPER = false** — Reference paper to base ideas on. Accepts: local PDF path, arXiv URL, or any paper URL. When set, the paper is summarized first (`idea-stage/REF_PAPER_SUMMARY.md`), then idea generation uses it as context. Combine with `base repo` for "improve this paper with this codebase" workflows.
+- **BASE_REPO = false** — Optional local path or URL for the official/reproducible baseline codebase. When set, inspect its real task-relevant execution chain before generating ideas (prioritize official code, task match, eval protocol, and reproducibility — not GitHub stars). Fallbacks: theory papers (definitions/theorems/proof deps), no-repo (note unverified implementation), giant repos (single execution chain), remote-only URL (never fabricate file paths).
 - **RESUMABLE = true** — Record stage evidence under `.aris/runs/<run_id>.json` and require a deterministic evidence gate before declaring the final report complete.
 
 > 💡 These are defaults. Override by telling the skill, e.g., `/idea-discovery "topic" — ref paper: https://arxiv.org/abs/2406.04329` or `/idea-discovery "topic" — compact: true`.
@@ -52,6 +53,14 @@ Each phase builds on the previous one's output. The final deliverables are a val
 
 Resolve `AUTO_PROCEED` once from `$ARGUMENTS` before Phase 0 and keep that mode
 for the entire workflow.
+
+Before the first phase, announce the resolved selection mode once in the user's
+language. Show only the matching line and start the phase in the same turn.
+
+- `AUTO_PROCEED=true` — I’ll report each choice and continue automatically. To pause before each choice, run `/idea-discovery "<topic>" — AUTO_PROCEED: false`.
+- `AUTO_PROCEED=false` — I’ll show the options and wait for your reply before each choice.
+
+If an interactive Feishu gate is enabled, mention that it still requires a reply.
 
 - **`AUTO_PROCEED=true` is non-blocking.** A checkpoint is a progress update,
   not a question. State the result and the automatically selected next action,
@@ -77,7 +86,7 @@ helper chain used by `/research-pipeline`: `.aris/tools/` → `tools/` →
 `$ARIS_REPO/tools/` → `~/.aris/repo/tools/`. If either helper is unavailable,
 the final report is `BLOCKED`; do not silently continue without a state record.
 
-For a new run, derive `<run_id>` from the direction slug and date, then start
+For a new run, derive `<run_id>` from the direction slug and date (append `-w1` when invoked by `/research-pipeline` so child phases never collide with the parent run state), then start
 this ordered state record with `--executor <actual-Claude-model>` (for example,
 `claude-sonnet-4.5`):
 
@@ -225,11 +234,11 @@ Invoke `/research-lit` to map the research landscape. Idea discovery is exactly 
 
 `— composed: idea-stage/IDEA_REPORT.md` puts `/research-lit` in composed mode (see *Output hygiene* above): it returns the landscape for folding into the report instead of writing a standalone landscape file. The report doesn't exist yet at Phase 1 — the directive names the *forthcoming* canonical doc, and `/idea-creator` creates it in Phase 2.
 
-If `gemini-cli` is not installed, `/research-lit` skips the Gemini source gracefully with a warning — no break to the pipeline. Users who want to force-disable Gemini in idea-discovery can pass `/idea-discovery "topic" — sources: all` explicitly (which becomes the literal source list, no auto-injection).
+If no Gemini search route is available, `/research-lit` skips the Gemini source gracefully with a warning — no break to the pipeline. Users who want to force-disable Gemini in idea-discovery can pass `/idea-discovery "topic" — sources: all` explicitly (which becomes the literal source list, no auto-injection).
 
 **What this does:**
 - Search arXiv, Google Scholar, Semantic Scholar for recent papers
-- Plus Gemini-driven broad discovery (sub-problem decomposition, naming variants, alias coverage) when `gemini-cli` is available
+- Plus Gemini-driven broad discovery (sub-problem decomposition, naming variants, alias coverage) through Antigravity CLI (`agy`) or an existing legacy Gemini setup
 - Build a landscape map: sub-directions, approaches, open problems
 - Identify structural gaps and recurring limitations
 - Output a literature summary (saved to working notes)
@@ -282,7 +291,7 @@ continue immediately in the same turn, without a question:
 
 1. [Idea 1] — Pilot: POSITIVE (+X%)
 2. [Idea 2] — Pilot: WEAK POSITIVE (+Y%)
-3. [Idea 3] — Pilot: NEGATIVE, eliminated
+3. [Idea 3] — Pilot: NEGATIVE / UNCERTAIN — retained with diagnostic note (not auto-eliminated if informative or underpowered)
 
 AUTO_PROCEED: selected [top-ranked idea(s)]. Continuing to Phase 3.
 ```
@@ -304,7 +313,7 @@ then end the turn.
 
 ### Phase 3: Deep Novelty Verification
 
-For each top idea (positive pilot signal), run a thorough novelty check:
+For each top idea (selected by information value, falsification clarity, and pilot adequacy — not positive pilot alone), run a thorough novelty check. **Reuse a valid pre-pilot novelty receipt** when the core mechanism, primary claim, closest prior work, and method identity are unchanged (re-run only when one of those changed or the receipt is missing):
 
 ```
 /novelty-check "[top idea 1 description]"
@@ -438,7 +447,7 @@ Write `idea-stage/IDEA_CANDIDATES.md` — a lean summary of the top 3-5 survivin
 |---|------|-------------|---------|---------------|--------|
 | 1 | [title] | +X% | Confirmed | X/10 | RECOMMENDED |
 | 2 | [title] | +Y% | Confirmed | X/10 | BACKUP |
-| 3 | [title] | Negative | — | — | ELIMINATED |
+| 3 | [title] | Negative / Uncertain | — | — | DIAGNOSTIC / DEFERRED |
 
 ## Active Idea: #1 — [title]
 - Hypothesis: [one sentence]

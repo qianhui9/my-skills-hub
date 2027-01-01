@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import importlib.util
+import io
 import json
 import subprocess
 import tempfile
 import unittest
+import uuid
 from pathlib import Path
 from unittest import mock
 
@@ -114,6 +116,7 @@ SAMPLE_BAD_IMAGE_STDOUT = """
 class _FakePopen:
     def __init__(self, pid: int = 12345) -> None:
         self.pid = pid
+        self.stdin = io.BytesIO()
 
 
 class CodexImage2ServerTests(unittest.TestCase):
@@ -418,6 +421,141 @@ class CodexImage2ServerTests(unittest.TestCase):
             self.assertIsNone(error)
             self.assertEqual(payload["status"], "failed")
             self.assertIn("exited before writing", payload["error"])
+
+    def test_status_rejects_job_ids_outside_the_jobs_dir(self) -> None:
+        # jobId comes from the agent. Before this guard, "../../victim" read and
+        # then rewrote a JSON file outside JOBS_DIR, an absolute path did the
+        # same, and a JSON array there raised AttributeError out of
+        # handle_request, which ends the server's read loop.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            jobs_dir = root / "state" / "jobs"
+            jobs_dir.mkdir(parents=True)
+            victim = root / "victim.json"
+            original = json.dumps({"jobId": "victim", "status": "queued", "workerPid": 0, "keep": "me"})
+            victim.write_text(original, encoding="utf-8")
+            (root / "array.json").write_text("[1, 2]", encoding="utf-8")
+            unsafe_ids = ["../../victim", str(root / "victim"), "../../array", "a/b", "..", "x" * 129]
+            with mock.patch.object(MODULE, "JOBS_DIR", jobs_dir):
+                for job_id in unsafe_ids:
+                    with self.subTest(job_id=job_id):
+                        payload, error = MODULE.get_generate_status(job_id)
+                        self.assertIsNone(payload)
+                        self.assertIn("jobId", error)
+                response = MODULE.handle_request({
+                    "jsonrpc": "2.0",
+                    "id": 7,
+                    "method": "tools/call",
+                    "params": {"name": "generate_status", "arguments": {"jobId": "../../array"}},
+                })
+            self.assertEqual(response["id"], 7)
+            self.assertTrue(response["result"]["isError"])
+            self.assertEqual(victim.read_text(encoding="utf-8"), original)
+
+    def test_status_still_accepts_generated_job_ids(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            jobs_dir = Path(tmpdir) / "jobs"
+            with mock.patch.object(MODULE, "JOBS_DIR", jobs_dir):
+                for job_id in (uuid.uuid4().hex, "stale-job", "dead_worker", "x" * 128):
+                    with self.subTest(job_id=job_id):
+                        self.assertEqual(MODULE.job_state_path(job_id), jobs_dir / f"{job_id}.json")
+                        payload, error = MODULE.get_generate_status(job_id)
+                        self.assertIsNone(payload)
+                        self.assertEqual(error, f"Unknown jobId: {job_id}")
+
+    def test_start_async_generate_does_not_clobber_fast_worker_completion(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cwd = Path(tmpdir) / "workspace"
+            jobs_dir = Path(tmpdir) / "jobs"
+            cwd.mkdir()
+
+            def spawn(args, **kwargs):
+                job_id = args[-1]
+
+                def finish() -> None:
+                    self.assertEqual(MODULE.run_async_job(job_id), 0)
+
+                if kwargs.get("stdin") != subprocess.PIPE:
+                    finish()
+                    return _FakePopen(pid=4321)
+
+                pipe = mock.Mock()
+                pipe.close.side_effect = finish
+                proc = _FakePopen(pid=4321)
+                proc.stdin = pipe
+                return proc
+
+            with mock.patch.object(MODULE, "JOBS_DIR", jobs_dir), mock.patch.object(
+                MODULE,
+                "run_codex_image",
+                return_value=({"outputPath": str(cwd / "out.png")}, None),
+            ), mock.patch.object(MODULE.subprocess, "Popen", side_effect=spawn):
+                started, error = MODULE.start_async_generate("Draw a workflow.", cwd=str(cwd))
+
+            self.assertIsNone(error)
+            stored = MODULE.read_json(jobs_dir / f"{started['jobId']}.json")
+            self.assertEqual(stored["status"], "completed")
+            self.assertEqual(stored["result"]["outputPath"], str(cwd / "out.png"))
+
+    def test_get_generate_status_preserves_result_written_during_liveness_check(self) -> None:
+        for terminal in ("completed", "failed"):
+            with self.subTest(terminal=terminal), tempfile.TemporaryDirectory() as tmpdir:
+                jobs_dir = Path(tmpdir) / "jobs"
+                jobs_dir.mkdir()
+                job_id = f"race-{terminal}"
+                job_path = jobs_dir / f"{job_id}.json"
+                job = {
+                    "jobId": job_id,
+                    "status": "running",
+                    "createdAt": MODULE.utc_now(),
+                    "startedAt": MODULE.utc_now(),
+                    "completedAt": None,
+                    "updatedAt": MODULE.utc_now(),
+                    "expiresAt": "2999-01-01T00:00:00Z",
+                    "workerPid": 321,
+                    "error": None,
+                    "result": None,
+                    "request": {},
+                }
+                MODULE.write_json(job_path, job)
+
+                def finish_then_exit(pid: int) -> str:
+                    self.assertEqual(pid, 321)
+                    job["status"] = terminal
+                    if terminal == "completed":
+                        job["result"] = {"outputPath": "/tmp/out.png"}
+                    else:
+                        job["error"] = "original diagnostic"
+                    MODULE.write_json(job_path, job)
+                    return "exited"
+
+                with mock.patch.object(MODULE, "JOBS_DIR", jobs_dir), mock.patch.object(
+                    MODULE,
+                    "classify_worker_state",
+                    side_effect=finish_then_exit,
+                ):
+                    payload, error = MODULE.get_generate_status(job_id)
+
+                self.assertIsNone(error)
+                self.assertTrue(payload["done"])
+                self.assertEqual(payload["status"], terminal)
+                self.assertEqual(MODULE.read_json(job_path), job)
+
+    def test_run_queued_job_requires_launcher_commit_byte(self) -> None:
+        for launch, expected_rc in ((b"", 1), (b"1", 0)):
+            with self.subTest(launch=launch):
+                worker = mock.Mock(return_value=0)
+                with mock.patch.object(MODULE, "_init_stdio", lambda: None), mock.patch.object(
+                    MODULE.sys, "argv", ["server.py", "--run-queued-job", "job1"]
+                ), mock.patch.object(MODULE.sys, "stdin", io.BytesIO(launch)), mock.patch.object(
+                    MODULE, "run_async_job", worker
+                ):
+                    rc = MODULE.main()
+                self.assertEqual(rc, expected_rc)
+                if launch:
+                    worker.assert_called_once_with("job1")
+                else:
+                    worker.assert_not_called()
 
 
 if __name__ == "__main__":

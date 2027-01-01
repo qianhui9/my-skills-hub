@@ -39,6 +39,7 @@ except ImportError:  # Windows: keep the previous best-effort behaviour
     fcntl = None
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -74,6 +75,13 @@ def tasks_lock(paths):
     with open(paths["base"] / ".tasks.lock", "w") as handle:
         fcntl.flock(handle, fcntl.LOCK_EX)
         yield
+
+
+def _clear_status(paths, name):
+    """Forget the previous registration's status while holding tasks_lock."""
+    (paths["status"] / f"{name}.json").unlink(missing_ok=True)
+    if (paths["status"] / "summary.txt").exists():
+        write_summary(paths["status"])
 
 
 def register_task(base_dir, task_json):
@@ -122,12 +130,15 @@ def register_task(base_dir, task_json):
                 tasks = []
 
         # Deduplicate: replace existing task with same name
+        replacing = any(t["name"] == task["name"] for t in tasks)
         tasks = [t for t in tasks if t["name"] != task["name"]]
         task["registered_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
         task["registered_epoch"] = time.time()  # tz-free grace anchor (loop PENDING→MISSING)
         tasks.append(task)
 
         paths["tasks"].write_text(json.dumps(tasks, indent=2))
+        if replacing:
+            _clear_status(paths, task["name"])
     detail = f"stale_after={task['stale_after_seconds']}s" if ttype == "loop" else task["session_type"]
     print(f"registered: {task['name']} ({ttype}, {detail})")
 
@@ -144,9 +155,7 @@ def unregister_task(base_dir, name):
             return
         tasks = [t for t in tasks if t["name"] != name]
         paths["tasks"].write_text(json.dumps(tasks, indent=2))
-    status_file = paths["status"] / f"{name}.json"
-    if status_file.exists():
-        status_file.unlink()
+        _clear_status(paths, name)
     print(f"unregistered: {name}")
 
 
@@ -154,18 +163,29 @@ def unregister_task(base_dir, name):
 
 
 def session_alive(session_name, session_type="screen"):
-    """Check if a tmux or screen session is alive."""
+    """Check if a tmux or screen session is alive.
+
+    Both calls are bounded: a wedged tmux server or screen would otherwise block
+    the monitoring loop forever while summary.txt keeps its last status. On
+    timeout, subprocess.TimeoutExpired propagates to run_watchdog's per-task
+    handler, which records ERROR and appends an alerts.log line.
+
+    The name must match exactly: tmux resolves "-t exp1" to "exp10" by
+    prefix unless the target starts with "=", and screen lists sessions as
+    "<pid>.<name>".
+    """
     if session_type == "tmux":
         r = subprocess.run(
-            ["tmux", "has-session", "-t", session_name],
-            capture_output=True,
+            ["tmux", "has-session", "-t", f"={session_name}"],
+            capture_output=True, timeout=10,
         )
         return r.returncode == 0
     else:  # screen
         r = subprocess.run(
-            ["screen", "-list"], capture_output=True, text=True,
+            ["screen", "-list"], capture_output=True, text=True, timeout=10,
         )
-        return session_name in r.stdout
+        pattern = rf"^\s*\d+\.{re.escape(session_name)}\s"
+        return re.search(pattern, r.stdout, re.MULTILINE) is not None
 
 
 # ── GPU checks ───────────────────────────────────────────────────
@@ -201,6 +221,10 @@ def get_path_size(path):
 
 
 def check_download(task, status_dir, interval):
+    return write_status(status_dir / f"{task['name']}.json", _probe_download(task, status_dir, interval))
+
+
+def _probe_download(task, status_dir, interval):
     name = task["name"]
     session = task["session"]
     session_type = task.get("session_type", "screen")
@@ -209,16 +233,16 @@ def check_download(task, status_dir, interval):
     now = time.strftime("%Y-%m-%dT%H:%M:%S")
 
     if not session_alive(session, session_type):
-        return write_status(status_file, {
+        return {
             "status": "DEAD", "task": name, "type": "download",
             "msg": f"{session_type} session gone", "ts": now,
-        })
+        }
 
     if not target:
-        return write_status(status_file, {
+        return {
             "status": "OK", "task": name, "type": "download",
             "msg": "alive, no target_path to check size", "ts": now,
-        })
+        }
 
     current_size = get_path_size(target)
 
@@ -232,39 +256,42 @@ def check_download(task, status_dir, interval):
             pass
 
     if current_size == prev_size and current_size > 0:
-        return write_status(status_file, {
+        return {
             "status": "STALLED", "task": name, "type": "download",
             "size": current_size, "msg": "no size growth", "ts": now,
-        })
+        }
 
     speed = (current_size - prev_size) / max(interval, 1)
 
     if 0 < speed < SLOW_SPEED_THRESHOLD:
-        return write_status(status_file, {
+        return {
             "status": "SLOW", "task": name, "type": "download",
             "size": current_size, "speed_mbps": round(speed / 1024 / 1024, 2),
             "ts": now,
-        })
+        }
 
-    return write_status(status_file, {
+    return {
         "status": "OK", "task": name, "type": "download",
         "size": current_size, "speed_mbps": round(speed / 1024 / 1024, 2),
         "ts": now,
-    })
+    }
 
 
 def check_training(task, status_dir):
+    return write_status(status_dir / f"{task['name']}.json", _probe_training(task))
+
+
+def _probe_training(task):
     name = task["name"]
     session = task["session"]
     session_type = task.get("session_type", "screen")
-    status_file = status_dir / f"{name}.json"
     now = time.strftime("%Y-%m-%dT%H:%M:%S")
 
     if not session_alive(session, session_type):
-        return write_status(status_file, {
+        return {
             "status": "DEAD", "task": name, "type": "training",
             "msg": f"{session_type} session gone", "ts": now,
-        })
+        }
 
     gpu_utils = get_gpu_util()
 
@@ -273,16 +300,16 @@ def check_training(task, status_dir):
     if gpus and gpu_utils:
         used_utils = [gpu_utils[i] for i in gpus if i < len(gpu_utils)]
         if used_utils and all(u < GPU_IDLE_THRESHOLD for u in used_utils):
-            return write_status(status_file, {
+            return {
                 "status": "IDLE", "task": name, "type": "training",
                 "gpu_util": {str(i): gpu_utils[i] for i in gpus if i < len(gpu_utils)},
                 "msg": f"GPUs idle (<{GPU_IDLE_THRESHOLD}%)", "ts": now,
-            })
+            }
 
-    return write_status(status_file, {
+    return {
         "status": "OK", "task": name, "type": "training",
         "gpu_util": gpu_utils, "ts": now,
-    })
+    }
 
 
 # ── Loop-liveness check (detect-only) ───────────────────────────
@@ -315,41 +342,44 @@ def check_loop(task, status_dir):
     external-cadence.md's fence on verdict-bearing loops. JSON is read best-effort only to
     recognize a COMPLETED loop; an unparseable file never causes STALE on its own.
     """
+    return write_status(status_dir / f"{task['name']}.json", _probe_loop(task))
+
+
+def _probe_loop(task):
     name = task["name"]
     state_file = Path(task.get("state_file", ""))
     stale_after = int(task.get("stale_after_seconds", 21600))
-    status_file = status_dir / f"{name}.json"
     now_str = time.strftime("%Y-%m-%dT%H:%M:%S")
 
     if not state_file.exists():
         # Fail-safe: a missing registered_epoch ⇒ epoch 0 ⇒ MISSING, never infinite grace.
         grace = time.time() - float(task.get("registered_epoch", 0.0))
         if grace <= stale_after:
-            return write_status(status_file, {
+            return {
                 "status": "PENDING", "task": name, "type": "loop",
-                "msg": "state file not present yet", "ts": now_str})
-        return write_status(status_file, {
+                "msg": "state file not present yet", "ts": now_str}
+        return {
             "status": "MISSING", "task": name, "type": "loop",
-            "msg": f"state file absent {int(grace)}s after register (path typo?)", "ts": now_str})
+            "msg": f"state file absent {int(grace)}s after register (path typo?)", "ts": now_str}
 
     try:
         state = json.loads(state_file.read_text())
         if _loop_is_completed(state):
-            return write_status(status_file, {
+            return {
                 "status": "COMPLETED", "task": name, "type": "loop",
-                "msg": "loop reports completion", "ts": now_str})
+                "msg": "loop reports completion", "ts": now_str}
     except (json.JSONDecodeError, OSError):
         pass  # not a terminal state we can read → fall through to mtime liveness
 
     age = int(time.time() - state_file.stat().st_mtime)
     if age > stale_after:
-        return write_status(status_file, {
+        return {
             "status": "STALE", "task": name, "type": "loop",
             "age_s": age, "stale_after": stale_after,
-            "msg": f"no state write in {age}s (> {stale_after}s)", "ts": now_str})
-    return write_status(status_file, {
+            "msg": f"no state write in {age}s (> {stale_after}s)", "ts": now_str}
+    return {
         "status": "OK", "task": name, "type": "loop",
-        "age_s": age, "stale_after": stale_after, "ts": now_str})
+        "age_s": age, "stale_after": stale_after, "ts": now_str}
 
 
 # ── Status output ────────────────────────────────────────────────
@@ -435,21 +465,32 @@ def run_watchdog(base_dir, interval):
             continue
 
         for task in tasks:
+            # Session and filesystem probes may block. Allow registration changes
+            # during the probe, then validate the snapshot before publishing.
             try:
                 if task["type"] == "download":
-                    check_download(task, paths["status"], interval)
+                    result = _probe_download(task, paths["status"], interval)
                 elif task["type"] == "training":
-                    check_training(task, paths["status"])
+                    result = _probe_training(task)
                 elif task["type"] == "loop":
-                    check_loop(task, paths["status"])
+                    result = _probe_loop(task)
+                else:
+                    continue
             except Exception as e:
-                write_status(
-                    paths["status"] / f"{task['name']}.json",
-                    {"status": "ERROR", "task": task["name"], "msg": str(e),
-                     "ts": time.strftime("%Y-%m-%dT%H:%M:%S")},
-                )
+                result = {"status": "ERROR", "task": task["name"], "msg": str(e),
+                          "ts": time.strftime("%Y-%m-%dT%H:%M:%S")}
 
-        write_summary(paths["status"])
+            with tasks_lock(paths):
+                try:
+                    current = json.loads(paths["tasks"].read_text())
+                except (json.JSONDecodeError, OSError):
+                    continue
+                # Includes registered_epoch, even for same-name replacements.
+                if task in current:
+                    write_status(paths["status"] / f"{task['name']}.json", result)
+
+        with tasks_lock(paths):
+            write_summary(paths["status"])
         time.sleep(interval)
 
 

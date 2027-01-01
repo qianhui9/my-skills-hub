@@ -67,7 +67,7 @@ theme_nature_contract <- function(base_size = 6.5, base_family = "Arial") {
       legend.title = element_text(size = base_size - 0.3),
       legend.text = element_text(size = base_size - 0.7),
       strip.text = element_text(size = base_size - 0.3, face = "bold"),
-      plot.title = element_text(size = base_size + 0.5, face = "bold"),
+      plot.title = element_text(size = base_size + 0.5, face = "bold", margin = margin(b = 2, unit = "pt")),
       panel.grid = element_blank()
     )
 }
@@ -92,17 +92,9 @@ save_pub_r <- function(plot, filename, width_mm = 183, height_mm = 120, dpi = 60
     )
   }
 
-  svglite::svglite(paste0(filename, ".svg"), width = w, height = h)
-  print(plot)
-  dev.off()
-
-  grDevices::cairo_pdf(paste0(filename, ".pdf"), width = w, height = h, family = "Arial")
-  print(plot)
-  dev.off()
-
-  ragg::agg_tiff(paste0(filename, ".tiff"), width = w, height = h, units = "in", res = dpi)
-  print(plot)
-  dev.off()
+  ggplot2::ggsave(paste0(filename, ".svg"), plot = plot, width = w, height = h, device = svglite::svglite)
+  ggplot2::ggsave(paste0(filename, ".pdf"), plot = plot, width = w, height = h, device = grDevices::cairo_pdf, family = "Arial")
+  ggplot2::ggsave(paste0(filename, ".tiff"), plot = plot, width = w, height = h, units = "in", dpi = dpi, device = ragg::agg_tiff)
 }
 ```
 

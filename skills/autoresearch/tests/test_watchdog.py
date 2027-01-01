@@ -168,6 +168,12 @@ class TestUnregisterTask(unittest.TestCase):
         watchdog.unregister_task(self.tmpdir, "anything")  # should not raise
 
 
+def screen_list(*names):
+    """`screen -list` output with one detached session per name."""
+    rows = "".join(f"\t{100 + i}.{n}\t(11/27/26 07:46:22)\t(Detached)\n" for i, n in enumerate(names))
+    return f"There is a screen on:\n{rows}{len(names)} Socket in /run/screen/S-user.\n"
+
+
 class TestSessionAlive(unittest.TestCase):
     """Test session_alive() for tmux and screen."""
 
@@ -187,7 +193,7 @@ class TestSessionAlive(unittest.TestCase):
 
     @patch('watchdog.subprocess.run')
     def test_screen_alive(self, mock_run):
-        mock_run.return_value = MagicMock(stdout="my-screen\t(Detached)\n", returncode=0)
+        mock_run.return_value = MagicMock(stdout=screen_list("my-screen"), returncode=0)
         self.assertTrue(watchdog.session_alive("my-screen", "screen"))
         args = mock_run.call_args[0][0]
         self.assertIn("screen", args)
@@ -199,12 +205,131 @@ class TestSessionAlive(unittest.TestCase):
 
     @patch('watchdog.subprocess.run')
     def test_default_session_type_is_screen(self, mock_run):
-        mock_run.return_value = MagicMock(stdout="exp01\t(Detached)\n", returncode=0)
+        mock_run.return_value = MagicMock(stdout=screen_list("exp01"), returncode=0)
         result = watchdog.session_alive("exp01")
         self.assertTrue(result)
         # screen -list should have been called
         args = mock_run.call_args[0][0]
         self.assertIn("screen", args)
+
+    @patch('watchdog.subprocess.run')
+    def test_tmux_target_is_the_exact_session_name(self, mock_run):
+        # Without the "=" prefix tmux resolves "exp1" to a live "exp10".
+        mock_run.return_value = MagicMock(returncode=0)
+        watchdog.session_alive("exp1", "tmux")
+        self.assertEqual(mock_run.call_args[0][0][-2:], ["-t", "=exp1"])
+
+    @patch('watchdog.subprocess.run')
+    def test_screen_name_must_match_the_whole_session_name(self, mock_run):
+        mock_run.return_value = MagicMock(stdout=screen_list("exp10"), returncode=0)
+        self.assertFalse(watchdog.session_alive("exp1", "screen"))
+        self.assertFalse(watchdog.session_alive("exp", "screen"))
+        self.assertTrue(watchdog.session_alive("exp10", "screen"))
+
+
+class TestSessionAliveTimeout(unittest.TestCase):
+    """A wedged tmux server or screen must not freeze the monitoring loop."""
+
+    def test_session_checks_are_bounded(self):
+        for session_type in ("tmux", "screen"):
+            with patch('watchdog.subprocess.run') as mock_run:
+                mock_run.return_value = MagicMock(returncode=0, stdout="")
+                watchdog.session_alive("exp01", session_type)
+                self.assertIsNotNone(
+                    mock_run.call_args.kwargs.get("timeout"),
+                    f"{session_type} liveness check has no timeout",
+                )
+
+    def test_hung_session_check_is_reported_as_error(self):
+        """One loop iteration: a timed-out check becomes an ERROR status and
+        an alerts.log line instead of blocking the daemon."""
+        import subprocess
+        base = tempfile.mkdtemp()
+        paths = watchdog.get_paths(base)
+        paths["base"].mkdir(parents=True, exist_ok=True)
+        paths["tasks"].write_text(json.dumps([
+            {"name": "exp01", "type": "training", "session": "exp01", "session_type": "tmux"},
+        ]))
+
+        def run(cmd, **kwargs):
+            if "timeout" not in kwargs:
+                # Unbounded call on a wedged tmux server: would block forever.
+                raise AssertionError("session check would hang: no timeout")
+            raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+
+        class StopLoop(Exception):
+            pass
+
+        with patch('watchdog.subprocess.run', side_effect=run), \
+             patch('watchdog.time.sleep', side_effect=StopLoop), \
+             patch('watchdog.signal.signal'):
+            with self.assertRaises(StopLoop):
+                watchdog.run_watchdog(base, 60)
+
+        status = json.loads((paths["status"] / "exp01.json").read_text())
+        self.assertEqual(status["status"], "ERROR")
+        self.assertIn("timed out", status["msg"])
+        self.assertIn("exp01: ERROR", paths["alerts"].read_text())
+
+
+class TestInFlightChecks(unittest.TestCase):
+    """Change the registry between a daemon's snapshot and its result."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = tmp.name
+        self.paths = watchdog.get_paths(self.base)
+        self.status = self.paths["status"] / "job.json"
+        self.task = {"name": "job", "type": "download", "session": "old"}
+        watchdog.register_task(self.base, json.dumps(self.task))
+
+    def _tick(self, probe):
+        class StopLoop(Exception):
+            pass
+
+        with patch("watchdog.session_alive", side_effect=probe) as session, \
+             patch("watchdog.time.sleep", side_effect=StopLoop), \
+             patch("watchdog.signal.signal"):
+            self.assertRaises(StopLoop, watchdog.run_watchdog, self.base, 60)
+        session.assert_called_once_with("old", "screen")
+
+    def test_unregister_during_check_does_not_resurrect_task(self):
+        def unregister(*args):
+            watchdog.unregister_task(self.base, "job")
+            return False
+
+        self._tick(unregister)
+        self.assertFalse(self.status.exists())
+        self.assertFalse(self.paths["alerts"].exists())
+        self.assertEqual(watchdog.write_summary(self.paths["status"]), "no tasks")
+
+    def test_failed_probe_cannot_overwrite_new_registration(self):
+        def replace(*args):
+            watchdog.register_task(self.base, json.dumps(dict(self.task, session="new")))
+            watchdog.write_status(self.status, {"task": "job", "status": "OK", "type": "download"})
+            raise TimeoutError("old session timed out")
+
+        self._tick(replace)
+        self.assertEqual(json.loads(self.status.read_text())["status"], "OK")
+        self.assertFalse(self.paths["alerts"].exists())
+        self.assertEqual((self.paths["status"] / "summary.txt").read_text(), "job(download): OK")
+
+    def test_replacement_does_not_inherit_previous_download_size(self):
+        watchdog.write_status(self.status, {"task": "job", "status": "OK", "type": "download", "size": 12})
+        watchdog.write_summary(self.paths["status"])
+        watchdog.register_task(self.base, json.dumps(dict(self.task, session="new", target_path="new.bin")))
+        self.assertFalse(self.status.exists())
+        self.assertEqual((self.paths["status"] / "summary.txt").read_text(), "no tasks")
+
+    def test_unrelated_registration_does_not_drop_current_result(self):
+        def unrelated(*args):
+            watchdog.register_task(self.base, json.dumps(dict(self.task, name="other")))
+            return False
+
+        self._tick(unrelated)
+        self.assertEqual(json.loads(self.status.read_text())["status"], "DEAD")
+        self.assertIn("job: DEAD", self.paths["alerts"].read_text())
 
 
 class TestGetGpuUtil(unittest.TestCase):
