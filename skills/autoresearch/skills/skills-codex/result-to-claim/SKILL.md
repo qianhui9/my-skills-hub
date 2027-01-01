@@ -35,6 +35,15 @@ Experiments produce numbers; this gate decides what those numbers *mean*. Collec
 
 ## Workflow
 
+**Pipeline checkpoint** (only when requested by `research-pipeline`).
+Include the supplied results and original success criterion in Step 1.
+Keep the evidence pre-check, selected reviewer, integrity checks, trace and
+unavailable-review behavior. After Step 3 and integrity checks, return the
+assessment and trace to the caller **before Step 4**. The pipeline owns the
+decision. Skip downstream actions and wiki updates in this mode. Do not
+replace the working claim or emit final paper claims. Normal standalone and
+end-of-review calls retain the full workflow.
+
 ### Step 1: Collect Results
 
 Gather experiment data from whatever sources are available in the project:
@@ -72,9 +81,10 @@ else
 fi
 ```
 
-Treat `path_missing` and `value_not_found` as unsupported evidence before the
-semantic review. `verified` means only that the cited value exists; it does not
-prove the claim. Pass the pre-check JSON path to the fresh reviewer. The Codex
+Treat `path_missing` as a missing-source error and `value_not_found` as **unverified**
+(derived means, unit conversions, or rounding must be recomputed or checked by the
+reviewer — do not label an unmatched derived value as fabricated evidence).
+`verified` means only that the cited value exists; it does not prove the claim. Pass the pre-check JSON path to the fresh reviewer. The Codex
 reviewer's positive result is classified from actual identities; a same-family
 result remains `review_independence: same-family` and
 `acceptance_status: provisional`. A deterministic evidence check never upgrades
@@ -118,6 +128,12 @@ spawn_agent:
     6. next_experiments_needed: specific experiments to fill gaps (if any)
     7. confidence: high | medium | low
 
+    For a pipeline checkpoint also report contribution and comparability.
+    Compare against the strongest credible baseline on the intended tasks.
+    Separate protocol, implementation or budget gaps from contrary evidence.
+    Identify any one comparison that would change the decision and explain
+    why the result matters for the original objective.
+
     Be honest. Do not inflate claims beyond what the data supports.
     A single positive result on one dataset does not support a general claim.
 ```
@@ -134,6 +150,7 @@ Extract structured fields from the secondary Codex response:
 - suggested_claim_revision: "..."
 - next_experiments_needed: "..."
 - confidence: high | medium | low
+- contribution and comparability: [pipeline checkpoint only]
 ```
 
 ### Step 3.5: Check Experiment Integrity (if audit exists)
@@ -160,6 +177,10 @@ else:
 
 See `shared-references/experiment-integrity.md` for the full integrity protocol.
 
+**Pipeline checkpoint returns here.** Send the original claim, support,
+confidence, comparison, evidence gaps and trace to the pipeline. Only the
+full workflow continues below.
+
 ### Step 4: Route Based on Verdict
 
 #### `no` — Claim not supported
@@ -169,6 +190,7 @@ See `shared-references/experiment-integrity.md` for the full integrity protocol.
    - Constraints for future attempts (what NOT to try again)
 2. Update the project pipeline status in `AGENTS.md` or project notes
 3. Decide whether to pivot to next idea from IDEA_CANDIDATES.md or try an alternative approach
+4. If the data shows a systematic counter-directional anomaly, run `/analyze-results` Step 3.5 (3-step triage) to separate artifacts from an informative lead — without altering the primary claim's `no` verdict.
 
 #### `partial` — Claim partially supported
 

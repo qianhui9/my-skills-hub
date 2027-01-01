@@ -27,6 +27,7 @@ from __future__ import annotations
 import json
 import os
 import queue
+import re
 import shutil
 import subprocess
 import sys
@@ -34,7 +35,7 @@ import threading
 import time
 import traceback
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set
 
 SERVER_NAME = "codex-exec"
 SERVER_VERSION = "1.0.0"
@@ -90,8 +91,22 @@ def read_message() -> Optional[Dict[str, Any]]:
 
 # ─── thread memory: what each thread was created with ────────────────────────
 
+THREAD_ID_RE = re.compile(r"^[0-9A-Za-z][0-9A-Za-z_-]{0,127}$")
+
+
+def validate_thread_id(thread_id: Any) -> str:
+    if not isinstance(thread_id, str) or not THREAD_ID_RE.fullmatch(thread_id):
+        raise ValueError("threadId must be 1-128 characters starting with an alphanumeric character and containing only letters, digits, '_' or '-'")
+    return thread_id
+
+
 def thread_file(thread_id: str) -> Path:
-    return THREADS_DIR / (thread_id + ".json")
+    safe_id = validate_thread_id(thread_id)
+    threads_root = THREADS_DIR.resolve()
+    candidate = (threads_root / f"{safe_id}.json").resolve()
+    if candidate.parent != threads_root:
+        raise ValueError("threadId resolves outside THREADS_DIR")
+    return candidate
 
 
 def recall_thread(thread_id: str) -> Dict[str, Any]:
@@ -107,12 +122,13 @@ def remember_thread(thread_id: str, opts: Dict[str, Any]) -> None:
     # one file per thread, written once by the server that created it — two
     # host sessions running their own bridge never touch the same file
     try:
+        target = thread_file(thread_id)
         THREADS_DIR.mkdir(parents=True, exist_ok=True)
-        tmp = thread_file(thread_id + ".tmp")
+        tmp = target.with_suffix(".tmp.json")
         with tmp.open("w", encoding="utf-8") as fh:
             json.dump(opts, fh)
-        tmp.replace(thread_file(thread_id))
-    except OSError:
+        tmp.replace(target)
+    except (OSError, ValueError):
         pass
 
 
@@ -145,8 +161,8 @@ def config_flags(config: Optional[Dict[str, Any]], prefix: str = "") -> List[str
 
 def build_argv(args: Dict[str, Any], resume_thread: Optional[str] = None) -> List[str]:
     argv = [CODEX_BIN, "exec"]
-    if resume_thread:
-        argv += ["resume", resume_thread]
+    if resume_thread is not None:
+        argv += ["resume", validate_thread_id(resume_thread)]
     argv += ["--skip-git-repo-check", "--json"]
     if resume_thread:
         # `resume` has no --sandbox/--cd; the sandbox comes back through config
@@ -276,7 +292,9 @@ def run_codex(argv: List[str], prompt: str, request_id: Any, progress_token: Any
                 continue
             etype = event.get("type", "")
             if etype == "thread.started":
-                outcome.thread_id = event.get("thread_id") or outcome.thread_id
+                thread_id = event.get("thread_id")
+                if isinstance(thread_id, str) and thread_id.strip():
+                    outcome.thread_id = thread_id
             elif etype == "item.completed":
                 item = event.get("item") or {}
                 if item.get("type") == "agent_message":
@@ -297,21 +315,31 @@ def run_codex(argv: List[str], prompt: str, request_id: Any, progress_token: Any
             progress(etype)
             service_inbox()
     finally:
-        stop_ticker.set()
-        proc.wait()
-        ticker_thread.join()   # nothing may touch the inbox after we hand control back
+        # stdout can close while the CLI is still finalizing the turn.
+        # Keep servicing pings and cancellation until the process exits.
+        try:
+            proc.wait()
+        finally:
+            stop_ticker.set()
+            ticker_thread.join()
         stderr_thread.join()
 
     if outcome.cancelled:
         outcome.error = "cancelled by client"
     elif outcome.failed:
         pass  # terminal failure: the codex error text stands
-    elif outcome.completed:
-        outcome.error = None  # an intermediate error the turn recovered from is not a failure
-    elif not outcome.error:
+    elif outcome.completed and proc.returncode == 0:
+        if not outcome.thread_id:
+            outcome.error = "codex exec did not return a thread id"
+        elif not isinstance(outcome.last_message, str) or not outcome.last_message.strip():
+            outcome.error = "codex exec completed without a usable agent message"
+        else:
+            outcome.error = None  # an intermediate error the turn recovered from is not a failure
+    elif outcome.completed or not outcome.error:
         stderr_text = b"".join(stderr_chunks).decode("utf-8", errors="replace").strip()
         tail = stderr_text[-2000:] if stderr_text else ""
-        outcome.error = f"codex exec exited with status {proc.returncode} before completing the turn" + (
+        phase = "after turn.completed" if outcome.completed else "before completing the turn"
+        outcome.error = f"codex exec exited with status {proc.returncode} {phase}" + (
             f"\n{tail}" if tail else ""
         )
     return outcome
@@ -406,11 +434,17 @@ def handle_call(request: Dict[str, Any], inbox: "queue.Queue[Dict[str, Any]]",
         thread_id = args.get("threadId") or args.get("conversationId")
         if not thread_id:
             return error_response(request_id, -32602, "threadId is required")
-        remembered = recall_thread(thread_id)
-        argv = build_argv(remembered, resume_thread=thread_id)
+        try:
+            thread_id = validate_thread_id(thread_id)
+            remembered = recall_thread(thread_id)
+            argv = build_argv(remembered, resume_thread=thread_id)
+        except ValueError as exc:
+            return error_response(request_id, -32602, str(exc))
         outcome = run_codex(argv, prompt, request_id, progress_token, inbox, deferred,
                             cwd=remembered.get("cwd"))
-        outcome.thread_id = outcome.thread_id or thread_id
+        if not outcome.error and outcome.thread_id != thread_id:
+            outcome.error = "codex exec resumed a different thread"
+        outcome.thread_id = thread_id
         return tool_result(request_id, outcome)
 
     return error_response(request_id, -32601, f"unknown tool: {name}")
@@ -452,12 +486,23 @@ def main() -> None:
     inbox: "queue.Queue[Dict[str, Any]]" = queue.Queue()
     deferred: List[Dict[str, Any]] = []
 
+    # Track calls from receipt to dispatch so cancellation can withdraw a queued
+    # call even while a different Codex process owns the execution slot.
+    pending_calls: Set[Any] = set()
+    pending_lock = threading.Lock()
+
     def reader() -> None:
         while True:
             msg = read_message()
-            if msg is None:
-                inbox.put({"__eof__": True})
-                return
+            with pending_lock:
+                if msg is None:
+                    pending_calls.clear()
+                    inbox.put({"__eof__": True})
+                    return
+                if msg.get("method") == "tools/call":
+                    pending_calls.add(msg.get("id"))
+                elif msg.get("method") == "notifications/cancelled":
+                    pending_calls.discard(msg.get("params", {}).get("requestId"))
             if msg:
                 inbox.put(msg)
 
@@ -467,6 +512,16 @@ def main() -> None:
         request = deferred.pop(0) if deferred else inbox.get()
         if request.get("__eof__"):
             break
+        if request.get("method") == "tools/call":
+            rid = request.get("id")
+            with pending_lock:
+                queued = rid in pending_calls
+                pending_calls.discard(rid)
+            if not queued:
+                cancelled = CallOutcome()
+                cancelled.error = "cancelled before Codex started"
+                send_message(tool_result(rid, cancelled))
+                continue
         try:
             response = handle_request(request, inbox, deferred)
         except Exception:

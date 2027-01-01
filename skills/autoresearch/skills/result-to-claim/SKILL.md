@@ -38,6 +38,15 @@ Experiments produce numbers; this gate decides what those numbers *mean*. Collec
 
 ## Workflow
 
+**Pipeline checkpoint** (only when requested by `research-pipeline`).
+Include the supplied results and original success criterion in Step 1.
+Keep the evidence pre-check, selected reviewer, integrity checks, trace and
+unavailable-review behavior. After Step 3 and integrity checks, return the
+assessment and trace to the caller **before Step 4**. The pipeline owns the
+decision. Skip downstream actions and wiki updates in this mode. Do not
+replace the working claim or emit final paper claims. Normal standalone and
+end-of-review calls retain the full workflow.
+
 ### Step 1: Collect Results
 
 Gather experiment data from whatever sources are available in the project:
@@ -105,16 +114,12 @@ fi
 The output is `{"results": [{id, value, source, status, ...}], "summary": {status: n}}`
 with `status ∈ {verified, value_not_found, path_missing, unparseable}`.
 
-**3. Act on the statuses.** Any claim returned `value_not_found` or `path_missing` is
-**hallucinated evidence** — mark it `claim_supported: no` with
-`integrity_status: evidence_not_found` immediately; do NOT spend a Codex call defending a
-number that isn't in the data. `unparseable` claims (no usable value/source) just go to
-the jury normally.
+**3. Act on the statuses.** `path_missing` indicates a broken source locator; `value_not_found` means the exact token was **not matched mechanically** (which can happen for derived means, unit conversions, or rounding) — mark it `unverified` and **route derived/converted values to recomputation or the Step-2 reviewer** rather than assuming fabrication. Only a confirmed absent/contradicted source value is `evidence_not_found`. `unparseable` claims (no usable value/source) go to the jury normally.
 
 **4. Carry the per-claim status into Step 2.** Feed a small
 `evidence pre-check: <id> → verified | value_not_found | path_missing | unparseable`
 table (from `.aris/evidence_precheck.json`) into the Step-2 Codex prompt so the jury knows
-which claims have real evidence to read. If the pre-check was skipped (helper unresolved),
+which claims have verified exact evidence vs. need recomputation/inspection. If the pre-check was skipped (helper unresolved),
 say so in that slot rather than omitting it.
 
 `verified` here means only that the cited evidence **exists** — whether it
@@ -123,7 +128,7 @@ gate DRIVES, it does not ACQUIT).
 
 ### Step 2: Codex Judgment
 
-Send the collected results to Codex for objective evaluation. Include ONLY claims that passed the Step 1.5 pre-check — claims already terminally rejected (`evidence_not_found`) keep their deterministic verdict and are NOT re-litigated here:
+Send the collected results to Codex for objective evaluation. Exclude only claims confirmed as `evidence_not_found` (broken path or contradicted source value); route `value_not_found` claims that may be derived means, unit conversions, or rounding to recomputation or the reviewer below:
 
 > Resolve this reviewer slot first; the following is the `backend=codex` example.
 
@@ -145,11 +150,12 @@ mcp__codex__codex:
     [paste key numbers, comparison deltas, significance]
 
     Evidence pre-check (deterministic, from Step 1.5):
-    [per-claim: <id> → verified | value_not_found | path_missing.
-     A value_not_found/path_missing means the cited number is NOT in its result
-     file — treat that claim as having no evidence; do not defend it. `verified`
-     means the number exists in the file — YOU still judge whether it supports
-     the claim.]
+    [per-claim: <id> → verified | value_not_found | path_missing | unparseable.
+     `value_not_found` means the exact token did not match mechanically (e.g. derived
+     mean, unit conversion, or rounding) — treat it as UNVERIFIED and recompute or
+     inspect the raw file; mark `evidence_not_found` only after confirming the value
+     is absent or contradicted. `verified` means only that the value exists — YOU
+     still judge whether it supports the claim.]
 
     Baselines:
     [baseline numbers and sources — reproduced or from paper]
@@ -165,6 +171,12 @@ mcp__codex__codex:
     5. suggested_claim_revision: if the claim should be strengthened, weakened, or reframed
     6. next_experiments_needed: specific experiments to fill gaps (if any)
     7. confidence: high | medium | low
+
+    For a pipeline checkpoint also report contribution and comparability.
+    Compare against the strongest credible baseline on the intended tasks.
+    Separate protocol, implementation or budget gaps from contrary evidence.
+    Identify any one comparison that would change the decision and explain
+    why the result matters for the original objective.
 
     Be honest. Do not inflate claims beyond what the data supports.
     A single positive result on one dataset does not support a general claim.
@@ -182,6 +194,7 @@ Extract structured fields from Codex response:
 - suggested_claim_revision: "..."
 - next_experiments_needed: "..."
 - confidence: high | medium | low
+- contribution and comparability: [pipeline checkpoint only]
 ```
 
 ### Step 3.5: Check Experiment Integrity (if audit exists)
@@ -208,6 +221,10 @@ else:
 
 See `shared-references/experiment-integrity.md` for the full integrity protocol.
 
+**Pipeline checkpoint returns here.** Send the original claim, support,
+confidence, comparison, evidence gaps and trace to the pipeline. Only the
+full workflow continues below.
+
 ### Step 4: Route Based on Verdict
 
 #### `no` — Claim not supported
@@ -217,6 +234,7 @@ See `shared-references/experiment-integrity.md` for the full integrity protocol.
    - Constraints for future attempts (what NOT to try again)
 2. Update CLAUDE.md Pipeline Status
 3. Decide whether to pivot to next idea from IDEA_CANDIDATES.md or try an alternative approach
+4. If the data shows a systematic counter-directional anomaly, run `/analyze-results` Step 3.5 (3-step triage) to separate artifacts from an informative lead — without altering the primary claim's `no` verdict.
 
 #### `partial` — Claim partially supported
 

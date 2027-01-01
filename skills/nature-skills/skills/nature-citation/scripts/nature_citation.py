@@ -15,6 +15,11 @@ import html
 import json
 import re
 import sys
+
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8")
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8")
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -796,6 +801,14 @@ def split_page_text(page: str) -> tuple[str, str]:
     return page, ""
 
 
+def pubmed_pages(article_node: ET.Element) -> tuple[str, str]:
+    # MedlinePgn shortens the last page ("436-44"); StartPage/EndPage hold full numbers.
+    start = xml_text(article_node.find("Pagination/StartPage"))
+    if start:
+        return start, xml_text(article_node.find("Pagination/EndPage"))
+    return split_page_text(xml_text(article_node.find("Pagination/MedlinePgn")))
+
+
 def pubmed_authors(article: ET.Element) -> tuple[list[str], list[str]]:
     authors: list[str] = []
     warnings: list[str] = []
@@ -839,7 +852,7 @@ def candidate_from_pubmed(article: ET.Element) -> Candidate | None:
     if not title or not journal:
         return None
     year, y1 = pubmed_date(article)
-    start_page, end_page = split_page_text(xml_text(article_node.find("Pagination/MedlinePgn")))
+    start_page, end_page = pubmed_pages(article_node)
     doi = ""
     for identifier in article.findall("PubmedData/ArticleIdList/ArticleId"):
         if identifier.attrib.get("IdType", "").lower() == "doi":

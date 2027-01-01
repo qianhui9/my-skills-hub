@@ -81,12 +81,21 @@ def build(config):
         "oom_retry": config.get("oom_retry", {"delay": 120, "max_attempts": 3}),
         "phases": [],
     }
+    # Optional settings queue_manager reads; absent means its own default.
+    for key in ("conda_hook", "gpu_free_threshold_mib", "batch_id"):
+        if key in config:
+            out[key] = config[key]
     for phase in config.get("phases", []):
         phase_out = {
             "name": phase["name"],
             "depends_on": phase.get("depends_on", []),
             "jobs": [],
         }
+        if "allow_failed_deps" in phase:
+            raw = phase["allow_failed_deps"]
+            if not isinstance(raw, bool):
+                raise ValueError(f"phase {phase['name']!r}: allow_failed_deps must be a boolean, got {raw!r}")
+            phase_out["allow_failed_deps"] = raw
         grid = phase.get("grid", {})
         template = phase.get("template", {})
         if not grid:

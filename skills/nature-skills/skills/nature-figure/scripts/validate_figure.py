@@ -16,6 +16,11 @@ import ast
 import json
 import re
 import sys
+
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8")
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8")
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Callable, Iterable
@@ -413,7 +418,10 @@ def check_editable_text(source: str, backend: str) -> Finding:
             missing.append("pdf.fonttype=42")
         return finding("EDITABLE-TEXT", "FAIL", "Missing editable-text settings", missing)
 
-    has_svg = bool(re.search(r"(?:svglite::)?svglite\s*\(", source))
+    has_svg = bool(
+        re.search(r"(?:svglite::)?svglite\s*\(", source)
+        or re.search(r"\bdevice\s*=\s*['\"]?(?:svglite::)?svglite\b", source)
+    )
     has_pdf = bool(
         re.search(r"(?:grDevices::)?cairo_pdf\s*\(", source)
         or re.search(r"\bdevice\s*=\s*['\"]?(?:grDevices::)?cairo_pdf\b", source)
@@ -494,6 +502,51 @@ def check_dimensions(source: str, backend: str) -> Finding:
         "WARN",
         f"Detected width {width:.1f} mm is not near the common 89/183 mm defaults; verify the target journal",
     )
+
+
+def check_title_spacing(source: str, backend: str) -> Finding:
+    """Flag literal padding on journal-width Python figures. Measure dynamic values at draw time."""
+    ok = finding("TITLE-SPACING", "PASS", "No excessive literal journal title padding detected")
+    if backend != "python":
+        return ok
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return ok  # SOURCE-SYNTAX reports the parse error.
+    if not any(0 < width <= 189 for width in candidate_widths_mm(ast.unparse(tree), backend)):
+        return ok
+    hits = []
+
+    def check(name: str, value: ast.expr | None) -> None:
+        if not isinstance(value, ast.Constant) or not isinstance(value.value, (int, float)):
+            return
+        pad = value.value
+        excessive = pad >= 1.5 if name == "tight_layout" else pad > 6
+        if excessive:
+            hits.append(f"line {value.lineno}: {name} padding {pad:g}")
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            name = getattr(node.func, "attr", getattr(node.func, "id", ""))
+            if name in {"set_title", "title", "tight_layout"}:
+                for kw in node.keywords:
+                    if kw.arg == "pad":
+                        check(name, kw.value)
+        elif isinstance(node, ast.Dict):
+            for key, value in zip(node.keys, node.values):
+                if isinstance(key, ast.Constant) and key.value == "axes.titlepad":
+                    check("axes.titlepad", value)
+        elif isinstance(node, ast.Assign) and any(
+            isinstance(t, ast.Subscript) and getattr(t.slice, "value", None) == "axes.titlepad"
+            for t in node.targets
+        ):
+            check("axes.titlepad", node.value)
+    if hits:
+        return finding(
+            "TITLE-SPACING", "WARN",
+            "Check title gaps at final size. Prefer constrained layout and 3 pt title padding.", hits,
+        )
+    return ok
 
 
 def check_sampling(source: str, _backend: str) -> Finding:
@@ -668,6 +721,7 @@ CHECKS: tuple[Callable[[str, str], Finding], ...] = (
     check_raster_exports,
     check_resolution,
     check_dimensions,
+    check_title_spacing,
     check_sampling,
     check_exclusions,
     check_demo_data,

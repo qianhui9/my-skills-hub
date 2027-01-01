@@ -69,7 +69,7 @@ Examples:
 | 5 | **Semantic Scholar API** | `semantic-scholar` | `$S2_FETCHER` resolves (canonical name `semantic_scholar_fetch.py`, per integration-contract §2 Codex chain) | Published venue papers (IEEE, ACM, Springer) with structured metadata: citation counts, venue info, TLDR. **Only runs when explicitly requested** |
 | 6 | **DeepXiv CLI** | `deepxiv` | `$DEEPXIV_FETCHER` resolves (canonical name `deepxiv_fetch.py`, per integration-contract §2) **and** `deepxiv` CLI present | Progressive paper retrieval: search, brief, head, section, trending, web search. **Only runs when explicitly requested** |
 | 7 | **Exa Search** | `exa` | `$EXA_FETCHER` resolves (canonical name `exa_search.py`, per integration-contract §2); fetcher handles `exa-py` SDK + API key internally | AI-powered broad web search with content extraction (highlights, text, summaries). Covers blogs, docs, news, companies, and research papers beyond arXiv/S2. **Only runs when explicitly requested** |
-| 8 | **Gemini** (MCP / CLI) | `gemini` | `mcp__gemini-cli__ask-gemini` is available, or `gemini` CLI is installed | AI-powered broad literature discovery that decomposes topics into sub-problems, aliases, and variants. **Only runs when explicitly requested** |
+| 8 | **Gemini** (Antigravity CLI) | `gemini` | Signed-in `agy`, or an existing legacy Gemini CLI / MCP setup | Broad literature discovery, enabled by explicitly including `gemini` in the source list |
 | 9 | **OpenAlex** | `openalex` | `$OPENALEX_FETCHER` resolves (canonical name `openalex_fetch.py`, per integration-contract §2 Codex chain) and Python `requests` is importable | Open citation graph with institutional affiliations, funding data, and broad work metadata. **Only runs when explicitly requested** |
 
 > If the user explicitly requests Zotero or Obsidian and that source is not configured, stop and tell the user how to enable it. Only sources that were not requested may be skipped silently.
@@ -80,15 +80,13 @@ Examples:
 
 Retrieval and extraction are breadth-bound. Freeze and sort canonical paper IDs,
 then partition them deterministically into `max_shards: 8` or fewer batches.
-The executor may use at most `max_concurrency: 4` active shards and requests
-`max_turns: 8`, read-only behavior, and `recursion: false` in every
-leaf-equivalent prompt.
+The executor may use at most `max_concurrency: 4` active shards.
 
-**Stock Codex enforcement: prompt-only.** Standard Codex `spawn_agent` exposes
-no per-child tool allowlist, recursion flag, or child turn-cap parameter. These
-worker restrictions are prompt conventions unless the active host supplies
-structural enforcement, so stock Codex does not provide the same hard tool,
-non-recursion, and turn boundary as the Claude leaf. The executor still enforces
+For these shards only, use `spawn_agent` with `agent_type: "aris-fanout-leaf"`
+when listed. Pass the shard ID, assigned IDs, evidence and output schema.
+If the role is unavailable, keep the read-only prompt fallback described in
+[`fan-out-pattern.md`](../shared-references/fan-out-pattern.md).
+Keep `max_turns: 8` and `recursion: false` on both paths. The executor enforces
 fixed shard and concurrency limits, no replacement workers, and the coverage
 receipt. A failed, malformed, or timed-out shard gets at most one executor-side
 **sequential fallback** and no replacement agent. Each shard
@@ -167,6 +165,7 @@ Before searching online, check if the user already has relevant papers locally:
 > Then continue to Step 1.
 
 ### Step 1: Search (external)
+- Note any official or reproducible baseline code repositories alongside key papers (prefer official implementation, task match, eval protocol, and reproducibility — never GitHub stars alone). Do not invent file paths for remote-only URLs.
 - Use WebSearch to find recent papers on the topic
 - Check arXiv, Semantic Scholar, Google Scholar
 - Focus on papers from last 2 years unless studying foundational work
@@ -318,40 +317,15 @@ If `exa_search.py` or the `exa-py` SDK is unavailable, skip this source graceful
 
 **Gemini search** (only when `gemini` is in sources):
 
-When the user explicitly requests `— sources: gemini` (or includes `gemini` in a combined source list), use Gemini for AI-powered broad literature discovery.
+Read the topic and optional filters: `— max:` (default 15), `— year:` (default 2022 onward), `— venues:`, `— code-only`, and `— model:`. Use the user's signed-in Antigravity CLI (`agy`; `agy models` lists available IDs). Build a search prompt asking Gemini to **use web search**, try relevant aliases, and return exact titles, authors, year, venue, primary source URLs (arXiv/DOI/publisher), code URLs when available, and a one-line contribution summary. Run:
 
-**Priority 1 — Gemini MCP** (preferred): Call `mcp__gemini-cli__ask-gemini` with the search prompt:
-
-```
-mcp__gemini-cli__ask-gemini({
-  prompt: 'You are a research literature scout. Search comprehensively for papers on: "QUERY"
-
-IMPORTANT CONSTRAINTS:
-1. Search from MULTIPLE angles — decompose the topic into sub-problems, aliases, neighboring tasks, and common benchmark/settings variants.
-2. Prefer papers that are genuinely relevant, not merely keyword-adjacent.
-3. Include top venues, journals, surveys, recent preprints, and papers with code when available.
-4. Focus on papers from 2022 onward unless older foundational work is necessary.
-
-For EACH paper found, provide ALL of the following:
-- Title: [exact title]
-- Authors: [full author list]
-- Year: [publication year]
-- Venue: [exact conference/journal name + year, or "arXiv preprint"]
-- arXiv ID: [format 2401.12345, or "N/A"]
-- DOI: [if available, or "N/A"]
-- Code URL: [GitHub/GitLab link if available, or "No code"]
-- Summary: [one-sentence core contribution]
-
-Find at least 15 papers.',
-  model: 'auto-gemini-3'
-})
+```bash
+agy --sandbox -p "$prompt"
+# Or with an explicit model ID:
+agy --sandbox --model "$model" -p "$prompt"
 ```
 
-**Priority 2 — Gemini CLI fallback** (if MCP unavailable): Use `gemini -p "...same prompt..." 2>/dev/null` via Bash (timeout: 120s).
-
-If both MCP and CLI are unavailable, skip this source gracefully and continue with the remaining requested sources.
-
-**Why use Gemini?** Gemini provides AI-driven discovery that goes beyond keyword matching — it decomposes topics, explores naming variants, and surfaces papers that traditional API-based searches may miss. It fills a different retrieval niche from structured database queries.
+If `agy` is absent, fall back to an existing `mcp__gemini-cli__ask-gemini` tool (passing `model` if specified) or `gemini -p "$prompt"` (`--model`). Open the primary links and match titles and bibliographic metadata before including papers; keep unresolved leads separate. If Gemini is unavailable or produces no verified papers, report that outcome and continue with the other requested sources.
 
 **De-duplication against other sources**:
 - Match by arXiv ID first, DOI second, normalized title third
@@ -432,7 +406,8 @@ Obsidian text, or readable local PDF/note paths. Identity fields or remote URLs
 alone are not sufficient for a worker that lacks reliable access to the
 parent's retrieval context. Pass the shard's absolute evidence-file path and
 assigned IDs in the worker prompt; the worker may extract only claims supported
-by that file.
+by that file. If the worker cannot read the file with its available tools,
+include the assigned evidence from that file directly in the shard message.
 
 If a paper has no abstract, source excerpt, readable local PDF, or readable
 local note, record `evidence_status: UNPROCESSABLE_NO_LOCAL_EVIDENCE`. Do not
